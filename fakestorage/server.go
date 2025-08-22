@@ -10,6 +10,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -31,7 +32,6 @@ import (
 	"github.com/fsouza/fake-gcs-server/internal/notification"
 	"github.com/gorilla/handlers"
 	"github.com/gorilla/mux"
-	"github.com/sirupsen/logrus"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
 )
@@ -44,7 +44,7 @@ const defaultPublicHost = "storage.googleapis.com"
 type Server struct {
 	backend      backend.Storage
 	uploads      sync.Map
-	transport    http.RoundTripper
+	transport    *muxTransport
 	ts           *httptest.Server
 	handler      http.Handler
 	options      Options
@@ -72,6 +72,10 @@ func NewServerWithHostPort(objects []Object, host string, port uint16) (*Server,
 		Port:           port,
 	})
 }
+
+type EventManagerOptions = notification.EventManagerOptions
+
+type EventNotificationOptions = notification.EventNotificationOptions
 
 // Options are used to configure the server on creation.
 type Options struct {
@@ -111,7 +115,7 @@ type Options struct {
 
 	// EventOptions contains the events that should be published and the URL
 	// of the Google cloud function such events should be published to.
-	EventOptions notification.EventManagerOptions
+	EventOptions EventManagerOptions
 
 	// Location used for buckets in the server.
 	BucketsLocation string
@@ -191,7 +195,15 @@ func NewServerWithOptions(options Options) (*Server, error) {
 }
 
 func newServer(options Options) (*Server, error) {
-	backendObjects := bufferedObjectsToBackendObjects(options.InitialObjects)
+	if len(options.InitialObjects) > 0 && options.Seed != "" {
+		return nil, errors.New("please provide either a seed directory or a list of initial objects")
+	}
+
+	var backendObjects []backend.StreamingObject
+	if len(options.InitialObjects) > 0 {
+		backendObjects = bufferedObjectsToBackendObjects(options.InitialObjects)
+	}
+
 	var backendStorage backend.Storage
 	var err error
 	if options.StorageRoot != "" {
@@ -216,6 +228,10 @@ func newServer(options Options) (*Server, error) {
 		eventManager: &notification.PubsubEventManager{},
 	}
 	s.buildMuxer()
+	_, err = s.seed()
+	if err != nil {
+		return nil, err
+	}
 	return &s, nil
 }
 
@@ -246,14 +262,21 @@ func (s *Server) buildMuxer() {
 
 	for _, r := range routers {
 		r.Path("/b").Methods(http.MethodGet).HandlerFunc(jsonToHTTPHandler(s.listBuckets))
+		r.Path("/b/").Methods(http.MethodGet).HandlerFunc(jsonToHTTPHandler(s.listBuckets))
 		r.Path("/b").Methods(http.MethodPost).HandlerFunc(jsonToHTTPHandler(s.createBucketByPost))
+		r.Path("/b/").Methods(http.MethodPost).HandlerFunc(jsonToHTTPHandler(s.createBucketByPost))
 		r.Path("/b/{bucketName}").Methods(http.MethodGet).HandlerFunc(jsonToHTTPHandler(s.getBucket))
+		r.Path("/b/{bucketName}").Methods(http.MethodPatch).HandlerFunc(jsonToHTTPHandler(s.updateBucket))
+		r.Path("/b/{bucketName}").Methods(http.MethodPost).Headers("X-HTTP-Method-Override", "PATCH").HandlerFunc(jsonToHTTPHandler(s.updateBucket))
 		r.Path("/b/{bucketName}").Methods(http.MethodDelete).HandlerFunc(jsonToHTTPHandler(s.deleteBucket))
 		r.Path("/b/{bucketName}/o").Methods(http.MethodGet).HandlerFunc(jsonToHTTPHandler(s.listObjects))
-		r.Path("/b/{bucketName}/o").Methods(http.MethodPost).HandlerFunc(jsonToHTTPHandler(s.insertObject))
+		r.Path("/b/{bucketName}/o/").Methods(http.MethodGet).HandlerFunc(jsonToHTTPHandler(s.listObjects))
 		r.Path("/b/{bucketName}/o/{objectName:.+}").Methods(http.MethodPatch).HandlerFunc(jsonToHTTPHandler(s.patchObject))
+		r.Path("/b/{bucketName}/o/{objectName:.+}").Methods(http.MethodPost).Headers("X-HTTP-Method-Override", "PATCH").HandlerFunc(jsonToHTTPHandler(s.patchObject))
 		r.Path("/b/{bucketName}/o/{objectName:.+}/acl").Methods(http.MethodGet).HandlerFunc(jsonToHTTPHandler(s.listObjectACL))
 		r.Path("/b/{bucketName}/o/{objectName:.+}/acl").Methods(http.MethodPost).HandlerFunc(jsonToHTTPHandler(s.setObjectACL))
+		r.Path("/b/{bucketName}/o/{objectName:.+}/acl/{entity}").Methods(http.MethodDelete).HandlerFunc(jsonToHTTPHandler(s.deleteObjectACL))
+		r.Path("/b/{bucketName}/o/{objectName:.+}/acl/{entity}").Methods(http.MethodGet).HandlerFunc(jsonToHTTPHandler(s.getObjectACL))
 		r.Path("/b/{bucketName}/o/{objectName:.+}/acl/{entity}").Methods(http.MethodPut).HandlerFunc(jsonToHTTPHandler(s.setObjectACL))
 		r.Path("/b/{bucketName}/o/{objectName:.+}").Methods(http.MethodGet, http.MethodHead).HandlerFunc(s.getObject)
 		r.Path("/b/{bucketName}/o/{objectName:.+}").Methods(http.MethodDelete).HandlerFunc(jsonToHTTPHandler(s.deleteObject))
@@ -266,6 +289,7 @@ func (s *Server) buildMuxer() {
 	handler.Path("/_internal/config").Methods(http.MethodPut).HandlerFunc(jsonToHTTPHandler(s.updateServerConfig))
 	handler.MatcherFunc(s.publicHostMatcher).Path("/_internal/config").Methods(http.MethodPut).HandlerFunc(jsonToHTTPHandler(s.updateServerConfig))
 	handler.Path("/_internal/reseed").Methods(http.MethodPut, http.MethodPost).HandlerFunc(jsonToHTTPHandler(s.reseedServer))
+	handler.Path("/_internal/delete_all").Methods(http.MethodPost).HandlerFunc(jsonToHTTPHandler(s.deleteAllFiles))
 	// Internal - end
 
 	// XML API
@@ -283,9 +307,13 @@ func (s *Server) buildMuxer() {
 
 	bucketHost := fmt.Sprintf("{bucketName}.%s", s.publicHost)
 	handler.Host(bucketHost).Path("/{objectName:.+}").Methods(http.MethodGet, http.MethodHead).HandlerFunc(s.downloadObject)
-	handler.Path("/download/storage/v1/b/{bucketName}/o/{objectName:.+}").Methods(http.MethodGet).HandlerFunc(s.downloadObject)
+	handler.Path("/download/storage/v1/b/{bucketName}/o/{objectName:.+}").Methods(http.MethodGet, http.MethodHead).HandlerFunc(s.downloadObject)
 	handler.Path("/upload/storage/v1/b/{bucketName}/o").Methods(http.MethodPost).HandlerFunc(jsonToHTTPHandler(s.insertObject))
+	handler.Path("/upload/storage/v1/b/{bucketName}/o/").Methods(http.MethodPost).HandlerFunc(jsonToHTTPHandler(s.insertObject))
 	handler.Path("/upload/storage/v1/b/{bucketName}/o").Methods(http.MethodPut).HandlerFunc(jsonToHTTPHandler(s.uploadFileContent))
+	handler.Path("/upload/storage/v1/b/{bucketName}/o/").Methods(http.MethodPut).HandlerFunc(jsonToHTTPHandler(s.uploadFileContent))
+	handler.Path("/upload/storage/v1/b/{bucketName}/o").Methods(http.MethodDelete).HandlerFunc(jsonToHTTPHandler(s.deleteResumableUpload))
+	handler.Path("/upload/storage/v1/b/{bucketName}/o/").Methods(http.MethodDelete).HandlerFunc(jsonToHTTPHandler(s.deleteResumableUpload))
 	handler.Path("/upload/resumable/{uploadId}").Methods(http.MethodPut, http.MethodPost).HandlerFunc(jsonToHTTPHandler(s.uploadFileContent))
 
 	// Batch endpoint
@@ -299,10 +327,21 @@ func (s *Server) buildMuxer() {
 	handler.Host(s.publicHost).Path("/{bucketName}").MatcherFunc(matchFormData).Methods(http.MethodPost, http.MethodPut).HandlerFunc(xmlToHTTPHandler(s.insertFormObject))
 	handler.Host(bucketHost).MatcherFunc(matchFormData).Methods(http.MethodPost, http.MethodPut).HandlerFunc(xmlToHTTPHandler(s.insertFormObject))
 
+	// Signed URLs (upload and download)
+	handler.MatcherFunc(s.publicHostMatcher).Path("/{bucketName}/{objectName:.+}").Methods(http.MethodPost, http.MethodPut).HandlerFunc(jsonToHTTPHandler(s.insertObject))
+	handler.MatcherFunc(s.publicHostMatcher).Path("/{bucketName}/{objectName:.+}").Methods(http.MethodGet, http.MethodHead).HandlerFunc(s.getObject)
+	handler.MatcherFunc(s.publicHostMatcher).Path("/{bucketName}/{objectName:.+}").Methods(http.MethodDelete).HandlerFunc(jsonToHTTPHandler(s.deleteObject))
+	handler.Host(bucketHost).Path("/{objectName:.+}").Methods(http.MethodPost, http.MethodPut).HandlerFunc(jsonToHTTPHandler(s.insertObject))
+	handler.Host("{bucketName:.+}").Path("/{objectName:.+}").Methods(http.MethodPost, http.MethodPut).HandlerFunc(jsonToHTTPHandler(s.insertObject))
+
 	s.handler = handler
 }
 
-func (s *Server) reseedServer(r *http.Request) jsonResponse {
+func (s *Server) seed() ([]backend.StreamingObject, error) {
+	if s.options.Seed == "" {
+		return nil, nil
+	}
+
 	initialObjects, emptyBuckets := generateObjectsFromFiles(s.options.Seed)
 
 	backendObjects := bufferedObjectsToBackendObjects(initialObjects)
@@ -314,14 +353,36 @@ func (s *Server) reseedServer(r *http.Request) jsonResponse {
 		s.backend, err = backend.NewStorageMemory(backendObjects)
 	}
 	if err != nil {
-		return errToJsonResponse(err)
+		return nil, err
 	}
 
 	for _, bucketName := range emptyBuckets {
 		s.CreateBucketWithOpts(CreateBucketOpts{Name: bucketName})
 	}
+	return backendObjects, nil
+}
+
+func (s *Server) reseedServer(r *http.Request) jsonResponse {
+	backendObjects, err := s.seed()
+	if err != nil {
+		return errToJsonResponse(err)
+	}
 
 	return jsonResponse{data: fromBackendObjects(backendObjects)}
+}
+
+func (s *Server) deleteAllFiles(r *http.Request) jsonResponse {
+	if err := s.backend.DeleteAllFiles(); err != nil {
+		return jsonResponse{
+			status:       http.StatusInternalServerError,
+			errorMessage: err.Error(),
+		}
+	}
+
+	return jsonResponse{
+		status: http.StatusOK,
+		data:   map[string]string{"message": "All files deleted successfully"},
+	}
 }
 
 func generateObjectsFromFiles(folder string) ([]Object, []string) {
@@ -397,10 +458,8 @@ func (s *Server) publicHostMatcher(r *http.Request, rm *mux.RouteMatch) bool {
 
 // Stop stops the server, closing all connections.
 func (s *Server) Stop() {
+	s.transport.closed = true
 	if s.ts != nil {
-		if transport, ok := s.transport.(*http.Transport); ok {
-			transport.CloseIdleConnections()
-		}
 		s.ts.Close()
 	}
 }
@@ -509,7 +568,6 @@ func (s *Server) handleBatchCall(w http.ResponseWriter, r *http.Request) {
 
 	_, err = b.WriteTo(w)
 	if err != nil {
-		logrus.New().Error(err)
 		http.Error(w, "unable to process request", http.StatusBadRequest)
 	}
 }

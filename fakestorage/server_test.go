@@ -26,8 +26,11 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	const emptyBucketDir = "../testdata/basic/empty-bucket"
-	err := ensureEmptyDir(emptyBucketDir)
+	emptyBucketDir, err := filepath.Abs(filepath.Join("..", "testdata", "basic", "empty-bucket"))
+	if err != nil {
+		panic(err)
+	}
+	err = ensureEmptyDir(emptyBucketDir)
 	if err != nil {
 		panic(err)
 	}
@@ -119,7 +122,7 @@ func TestGenerateObjectsFromFiles(t *testing.T) {
 			},
 		},
 		{
-			name:   "should skip inexistent folder",
+			name:   "should skip nonexistent folder",
 			folder: "../testdata/i-dont-exist",
 		},
 		{
@@ -202,7 +205,7 @@ func TestGenerateObjectsFromFiles(t *testing.T) {
 			if diff := cmp.Diff(objects, test.expectedObjects, cmpOpts...); diff != "" {
 				t.Errorf("wrong list of objects returned\nwant %#v\ngot  %#v\ndiff: %s", test.expectedObjects, objects, diff)
 			}
-			if diff := cmp.Diff(emptyBuckets, test.expectedEmptyBuckets); diff != "" {
+			if !cmp.Equal(emptyBuckets, test.expectedEmptyBuckets) {
 				t.Errorf("wrong list of empty buckets returned\nwant %#v\ngot  %#v", test.expectedEmptyBuckets, emptyBuckets)
 			}
 		})
@@ -455,7 +458,7 @@ func TestDownloadPartialPublicHostMatch(t *testing.T) {
 	}
 }
 
-func TestDownloadPartialHostValidationShouldntValidatePortPartially(t *testing.T) {
+func TestDownloadPartialHostValidationShouldNotValidatePortPartially(t *testing.T) {
 	server, err := NewServerWithOptions(Options{PublicHost: "127.0.0.1", InitialObjects: []Object{
 		{ObjectAttrs: ObjectAttrs{BucketName: "some-bucket", Name: "files/txt/text-01.txt"}, Content: []byte("something")},
 	}})
@@ -541,7 +544,9 @@ func testDownloadObject(t *testing.T, server *Server) {
 	for _, test := range tests {
 		test := test
 		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
+			// The tests cannot be run in parallel, because if one of them
+			// fails early, the parent test will close the server, failing the
+			// remaining ones.
 			client := server.HTTPClient()
 			url := server.scheme() + test.url
 			req, err := http.NewRequest(test.method, url, nil)
@@ -678,6 +683,47 @@ func TestUpdateServerConfig(t *testing.T) {
 			assert.Equal(t, test.expectedExternalUrl, server.externalURL)
 			assert.Equal(t, test.expectedPublicHost, server.publicHost)
 		})
+	}
+}
+
+func TestInternalReseed(t *testing.T) {
+	opts := Options{
+		PublicHost:  "0.0.0.0:4443",
+		ExternalURL: "https://0.0.0.0:4443",
+		Seed:        "../testdata/basic",
+	}
+	server, err := NewServerWithOptions(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server.CreateBucket("sample-bucket")
+	server.CreateObject(Object{
+		ObjectAttrs: ObjectAttrs{
+			BucketName: "sample-bucket",
+			Name:       "something.txt",
+		},
+		Content: []byte("hello"),
+	})
+
+	client := server.HTTPClient()
+	req, err := http.NewRequest(http.MethodPost, "https://0.0.0.0:4443/_internal/reseed", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("wrong status returned\nwant %d\ngot  %d", http.StatusOK, resp.StatusCode)
+	}
+
+	obj, err := server.GetObject("sample-bucket", "something.txt")
+	if err == nil {
+		t.Errorf("got unexpected <nil> error after reseeding. Object still exists? Object: %#v", obj)
 	}
 }
 
@@ -1012,7 +1058,7 @@ func TestServerEventNotification(t *testing.T) {
 			}
 			eventManager := &fakeEventManager{}
 			server.eventManager = eventManager
-			err = server.backend.CreateBucket(obj.BucketName, test.versioningEnabled)
+			err = server.backend.CreateBucket(obj.BucketName, backend.BucketAttrs{VersioningEnabled: test.versioningEnabled})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1051,7 +1097,7 @@ func TestServerBatchRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = server.backend.CreateBucket("some-bucket", true)
+	err = server.backend.CreateBucket("some-bucket", backend.BucketAttrs{VersioningEnabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1214,7 +1260,6 @@ func runServersTest(t *testing.T, runOpts runServersOptions, fn func(*testing.T,
 		)
 	}
 	for _, test := range testScenarios {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			server, err := NewServerWithOptions(test.options)
@@ -1225,4 +1270,22 @@ func runServersTest(t *testing.T, runOpts runServersOptions, fn func(*testing.T,
 			fn(t, server)
 		})
 	}
+}
+
+func TestServerStartStop(t *testing.T) {
+	ctx := context.Background()
+
+	server, err := NewServerWithOptions(Options{InitialObjects: []Object{
+		{ObjectAttrs: ObjectAttrs{BucketName: "some-bucket", Name: "text-01.txt"}, Content: []byte("something")},
+	}})
+	assert.NoError(t, err)
+	client := server.Client()
+
+	_, err = client.Bucket("some-bucket").Object("text-01.txt").NewReader(ctx)
+	assert.NoError(t, err)
+
+	server.Stop()
+
+	_, err = client.Bucket("some-bucket").Object("text-01.txt").NewReader(ctx)
+	assert.EqualError(t, err, `Get "https://storage.googleapis.com/some-bucket/text-01.txt": server closed`)
 }

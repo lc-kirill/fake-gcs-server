@@ -75,17 +75,26 @@ func NewStorageFS(objects []StreamingObject, rootDir string) (Storage, error) {
 
 // CreateBucket creates a bucket in the fs backend. A bucket is a folder in the
 // root directory.
-func (s *storageFS) CreateBucket(name string, versioningEnabled bool) error {
-	if versioningEnabled {
-		return errors.New("not implemented: fs storage type does not support versioning yet")
-	}
+func (s *storageFS) CreateBucket(name string, bucketAttrs BucketAttrs) error {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
-	return s.createBucket(name)
+	return s.createBucket(name, bucketAttrs)
 }
 
-func (s *storageFS) createBucket(name string) error {
-	return os.MkdirAll(filepath.Join(s.rootDir, url.PathEscape(name)), 0o700)
+func (s *storageFS) createBucket(name string, bucketAttrs BucketAttrs) error {
+	if bucketAttrs.VersioningEnabled {
+		return errors.New("not implemented: fs storage type does not support versioning yet")
+	}
+	path := filepath.Join(s.rootDir, url.PathEscape(name))
+	err := os.MkdirAll(path, 0o700)
+	if err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(bucketAttrs)
+	if err != nil {
+		return err
+	}
+	return writeFile(path+bucketMetadataSuffix, encoded, 0o600)
 }
 
 // ListBuckets returns a list of buckets from the list of directories in the
@@ -104,7 +113,11 @@ func (s *storageFS) ListBuckets() ([]Bucket, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to unescape object name %s: %w", info.Name(), err)
 			}
-			buckets = append(buckets, Bucket{Name: unescaped})
+			fileInfo, err := info.Info()
+			if err != nil {
+				return nil, fmt.Errorf("failed to get file info for %s: %w", info.Name(), err)
+			}
+			buckets = append(buckets, Bucket{Name: unescaped, TimeCreated: timespecToTime(createTimeFromFileInfo(fileInfo))})
 		}
 	}
 	return buckets, nil
@@ -114,16 +127,49 @@ func timespecToTime(ts syscall.Timespec) time.Time {
 	return time.Unix(int64(ts.Sec), int64(ts.Nsec))
 }
 
+func (s *storageFS) UpdateBucket(bucketName string, attrsToUpdate BucketAttrs) error {
+	if attrsToUpdate.VersioningEnabled {
+		return errors.New("not implemented: fs storage type does not support versioning yet")
+	}
+	encoded, err := json.Marshal(attrsToUpdate)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(s.rootDir, url.PathEscape(bucketName))
+	return writeFile(path+bucketMetadataSuffix, encoded, 0o600)
+}
+
 // GetBucket returns information about the given bucket, or an error if it
 // doesn't exist.
 func (s *storageFS) GetBucket(name string) (Bucket, error) {
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
-	dirInfo, err := os.Stat(filepath.Join(s.rootDir, url.PathEscape(name)))
+	path := filepath.Join(s.rootDir, url.PathEscape(name))
+	dirInfo, err := os.Stat(path)
 	if err != nil {
 		return Bucket{}, err
 	}
-	return Bucket{Name: name, VersioningEnabled: false, TimeCreated: timespecToTime(createTimeFromFileInfo(dirInfo))}, err
+	attrs, err := getBucketAttributes(path)
+	if err != nil {
+		return Bucket{}, err
+	}
+	return Bucket{Name: name, VersioningEnabled: false, TimeCreated: timespecToTime(createTimeFromFileInfo(dirInfo)), DefaultEventBasedHold: attrs.DefaultEventBasedHold}, err
+}
+
+func getBucketAttributes(path string) (BucketAttrs, error) {
+	content, err := os.ReadFile(path + bucketMetadataSuffix)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return BucketAttrs{}, nil
+		}
+		return BucketAttrs{}, err
+	}
+	var attrs BucketAttrs
+	err = json.Unmarshal(content, &attrs)
+	if err != nil {
+		return BucketAttrs{}, err
+	}
+	return attrs, nil
 }
 
 // DeleteBucket removes the bucket from the backend.
@@ -162,7 +208,7 @@ func (s *storageFS) CreateObject(obj StreamingObject, conditions Conditions) (St
 
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
-	err := s.createBucket(obj.BucketName)
+	err := s.createBucket(obj.BucketName, BucketAttrs{VersioningEnabled: false})
 	if err != nil {
 		return StreamingObject{}, err
 	}
@@ -205,7 +251,10 @@ func (s *storageFS) CreateObject(obj StreamingObject, conditions Conditions) (St
 		obj.Md5Hash = hasher.EncodedMd5Hash()
 	}
 	if obj.Etag == "" {
-		obj.Etag = fmt.Sprintf("%q", obj.Md5Hash)
+		obj.Etag = obj.Md5Hash
+	}
+	if obj.StorageClass == "" {
+		obj.StorageClass = "STANDARD"
 	}
 
 	// TODO: Handle if metadata is not present more gracefully?
@@ -228,7 +277,7 @@ func (s *storageFS) CreateObject(obj StreamingObject, conditions Conditions) (St
 }
 
 // ListObjects lists the objects in a given bucket with a given prefix and
-// delimeter.
+// delimiter.
 func (s *storageFS) ListObjects(bucketName string, prefix string, versions bool) ([]ObjectAttrs, error) {
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
@@ -269,7 +318,7 @@ func (s *storageFS) GetObject(bucketName, objectName string) (StreamingObject, e
 	return s.getObject(bucketName, objectName)
 }
 
-// GetObjectWithGeneration retrieves an specific version of the object. Not
+// GetObjectWithGeneration retrieves a specific version of the object. Not
 // implemented for this backend.
 func (s *storageFS) GetObjectWithGeneration(bucketName, objectName string, generation int64) (StreamingObject, error) {
 	obj, err := s.GetObject(bucketName, objectName)
@@ -391,7 +440,7 @@ func concatObjectReaders(objects []StreamingObject) io.ReadSeekCloser {
 	return concatenatedContent{io.MultiReader(readers...)}
 }
 
-func (s *storageFS) ComposeObject(bucketName string, objectNames []string, destinationName string, metadata map[string]string, contentType string) (StreamingObject, error) {
+func (s *storageFS) ComposeObject(bucketName string, objectNames []string, destinationName string, metadata map[string]string, contentType string, contentDisposition string, contentLanguage string) (StreamingObject, error) {
 	var sourceObjects []StreamingObject
 	for _, n := range objectNames {
 		obj, err := s.GetObject(bucketName, n)
@@ -402,12 +451,16 @@ func (s *storageFS) ComposeObject(bucketName string, objectNames []string, desti
 		sourceObjects = append(sourceObjects, obj)
 	}
 
+	now := time.Now().Format(timestampFormat)
 	dest := StreamingObject{
 		ObjectAttrs: ObjectAttrs{
-			BucketName:  bucketName,
-			Name:        destinationName,
-			ContentType: contentType,
-			Created:     time.Now().String(),
+			BucketName:         bucketName,
+			Name:               destinationName,
+			ContentType:        contentType,
+			ContentDisposition: contentDisposition,
+			ContentLanguage:    contentLanguage,
+			Created:            now,
+			Updated:            now,
 		},
 	}
 
@@ -420,4 +473,13 @@ func (s *storageFS) ComposeObject(bucketName string, objectNames []string, desti
 	}
 
 	return result, nil
+}
+
+func (s *storageFS) DeleteAllFiles() error {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	if err := os.RemoveAll(s.rootDir); err != nil {
+		return err
+	}
+	return os.MkdirAll(s.rootDir, 0o700)
 }

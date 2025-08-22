@@ -17,16 +17,8 @@ import (
 	"github.com/fsouza/fake-gcs-server/internal/checksum"
 )
 
-func tempDir() string {
-	if runtime.GOOS == "linux" {
-		return "/var/tmp"
-	} else {
-		return os.TempDir()
-	}
-}
-
 func makeStorageBackends(t *testing.T) (map[string]Storage, func()) {
-	tempDir, err := os.MkdirTemp(tempDir(), "fakegcstest")
+	tempDir, err := os.MkdirTemp("", "fakegcstest")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +117,7 @@ func TestObjectCRUD(t *testing.T) {
 			// Delete in non-existent case
 			err = storage.DeleteObject(bucketName, objectName)
 			shouldError(t, err)
-			err = storage.CreateBucket(bucketName, versioningEnabled)
+			err = storage.CreateBucket(bucketName, BucketAttrs{VersioningEnabled: versioningEnabled})
 			if reflect.TypeOf(storage) == reflect.TypeOf(&storageFS{}) && versioningEnabled {
 				t.Log("FS storage type should not implement versioning")
 				shouldError(t, err)
@@ -211,7 +203,7 @@ func TestObjectQueryErrors(t *testing.T) {
 		versioningEnabled := versioningEnabled
 		testForStorageBackends(t, func(t *testing.T, storage Storage) {
 			const bucketName = "random-bucket"
-			err := storage.CreateBucket(bucketName, versioningEnabled)
+			err := storage.CreateBucket(bucketName, BucketAttrs{VersioningEnabled: versioningEnabled})
 			if reflect.TypeOf(storage) == reflect.TypeOf(&storageFS{}) && versioningEnabled {
 				t.Log("FS storage type should not implement versioning")
 				shouldError(t, err)
@@ -233,6 +225,66 @@ func TestObjectQueryErrors(t *testing.T) {
 	}
 }
 
+func TestBucketAttrsUpdateVersioning(t *testing.T) {
+	testForStorageBackends(t, func(t *testing.T, storage Storage) {
+		bucketName := "randombucket"
+		initBucketAttrs := BucketAttrs{VersioningEnabled: false}
+		updatedBucketAttrs := BucketAttrs{VersioningEnabled: true}
+		err := storage.CreateBucket(bucketName, initBucketAttrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = storage.UpdateBucket(bucketName, updatedBucketAttrs)
+		if reflect.TypeOf(storage) == reflect.TypeOf(&storageFS{}) {
+			if err == nil {
+				t.Fatal("fs storage should not accept updating buckets with versioning, but it's not failing")
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			} else {
+				bucket, err := storage.GetBucket(bucketName)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bucket.VersioningEnabled != updatedBucketAttrs.VersioningEnabled {
+					t.Errorf("Expected versioning enabled to be %v, instead got %v", updatedBucketAttrs.VersioningEnabled, bucket.VersioningEnabled)
+				}
+			}
+		}
+	})
+}
+
+func TestBucketAttrsStoreRetrieveUpdate(t *testing.T) {
+	testForStorageBackends(t, func(t *testing.T, storage Storage) {
+		bucketName := "randombucket"
+		initBucketAttrs := BucketAttrs{DefaultEventBasedHold: true, VersioningEnabled: false}
+		updatedBucketAttrs := BucketAttrs{DefaultEventBasedHold: false}
+		err := storage.CreateBucket(bucketName, initBucketAttrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bucket, err := storage.GetBucket(bucketName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bucket.DefaultEventBasedHold != initBucketAttrs.DefaultEventBasedHold {
+			t.Errorf("Expected bucket default event based hold to be true")
+		}
+		err = storage.UpdateBucket(bucketName, updatedBucketAttrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bucket, err = storage.GetBucket(bucketName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bucket.DefaultEventBasedHold != updatedBucketAttrs.DefaultEventBasedHold {
+			t.Errorf("Expected bucket default event based hold to be false")
+		}
+	})
+}
+
 func TestBucketCreateGetListDelete(t *testing.T) {
 	testForStorageBackends(t, func(t *testing.T, storage Storage) {
 		buckets, err := storage.ListBuckets()
@@ -243,20 +295,17 @@ func TestBucketCreateGetListDelete(t *testing.T) {
 			t.Fatalf("more than zero buckets found: %d, and expecting zero when starting the test", len(buckets))
 		}
 		bucketsToTest := []Bucket{
-			{"prod-bucket", false, time.Time{}},
-			{"prod-bucket-with-versioning", true, time.Time{}},
+			{"prod-bucket", false, time.Time{}, false},
+			{"prod-bucket-with-versioning", true, time.Time{}, false},
 		}
 		for _, bucket := range bucketsToTest {
 			_, err := storage.GetBucket(bucket.Name)
 			if err == nil {
 				t.Fatalf("bucket %s, exists before being created", bucket.Name)
 			}
-			// The FS backend uses filesystem timestamps to store bucket creation time.
-			// Use a large +/- 5 second window to allow for an imperfectly synchronized
-			// clock generating the filesystem timestamp and to reduce test flakes.
-			timeBeforeCreation := time.Now().Add(-5 * time.Second)
-			err = storage.CreateBucket(bucket.Name, bucket.VersioningEnabled)
-			timeAfterCreation := time.Now().Add(5 * time.Second)
+			timeBeforeCreation := time.Now()
+			err = storage.CreateBucket(bucket.Name, BucketAttrs{VersioningEnabled: bucket.VersioningEnabled})
+			timeAfterCreation := time.Now()
 			if reflect.TypeOf(storage) == reflect.TypeOf(&storageFS{}) && bucket.VersioningEnabled {
 				if err == nil {
 					t.Fatal("fs storage should not accept creating buckets with versioning, but it's not failing")
@@ -271,7 +320,7 @@ func TestBucketCreateGetListDelete(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !isBucketEquivalentTo(bucketFromStorage, bucket, timeBeforeCreation, timeAfterCreation) {
-				t.Errorf("bucket %v does not have the expected props after retrieving. Expected %v and time between %v and %v",
+				t.Errorf("bucket %v does not have the expected props after retrieving. Expected %v and time roughly between %v and %v",
 					bucketFromStorage, bucket, timeBeforeCreation, timeAfterCreation)
 			}
 			buckets, err = storage.ListBuckets()
@@ -284,6 +333,9 @@ func TestBucketCreateGetListDelete(t *testing.T) {
 			if buckets[0].Name != bucket.Name {
 				t.Errorf("listed bucket has unexpected name. Expected %s, actual: %v", bucket.Name, buckets[0].Name)
 			}
+			if !isTimeRoughlyInRange(buckets[0].TimeCreated, timeBeforeCreation, timeAfterCreation) {
+				t.Errorf("listed bucket has unexpected creation time. Expected roughly between %v and %v, actual: %v", timeBeforeCreation, timeAfterCreation, buckets[0].TimeCreated)
+			}
 			err = storage.DeleteBucket(bucket.Name)
 			if err != nil {
 				t.Fatal(err)
@@ -292,21 +344,30 @@ func TestBucketCreateGetListDelete(t *testing.T) {
 	})
 }
 
-func isBucketEquivalentTo(a, b Bucket, earliest, latest time.Time) bool {
+func isBucketEquivalentTo(a, b Bucket, before, after time.Time) bool {
 	return a.Name == b.Name &&
 		a.VersioningEnabled == b.VersioningEnabled &&
-		a.TimeCreated.After(earliest) && a.TimeCreated.Before(latest)
+		isTimeRoughlyInRange(a.TimeCreated, before, after)
+}
+
+func isTimeRoughlyInRange(t, before, after time.Time) bool {
+	// The FS backend uses filesystem timestamps to store bucket creation time.
+	// Use a large +/- 5 second window to allow for an imperfectly synchronized
+	// clock generating the filesystem timestamp and to reduce test flakes.
+	earliest := before.Add(-5 * time.Second)
+	latest := after.Add(5 * time.Second)
+	return t.After(earliest) && t.Before(latest)
 }
 
 func TestBucketDuplication(t *testing.T) {
 	const bucketName = "prod-bucket"
 	testForStorageBackends(t, func(t *testing.T, storage Storage) {
-		err := storage.CreateBucket(bucketName, false)
+		err := storage.CreateBucket(bucketName, BucketAttrs{VersioningEnabled: false})
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		err = storage.CreateBucket(bucketName, true)
+		err = storage.CreateBucket(bucketName, BucketAttrs{VersioningEnabled: true})
 		if err == nil {
 			t.Fatal("we were expecting a bucket duplication error")
 		}

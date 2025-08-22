@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package backend proides the backends used by fake-gcs-server.
+// Package backend provides the backends used by fake-gcs-server.
 package backend
 
 type Conditions interface {
@@ -18,9 +18,10 @@ func (NoConditions) ConditionsMet(int64) bool {
 // Storage is the generic interface for implementing the backend storage of the
 // server.
 type Storage interface {
-	CreateBucket(name string, versioningEnabled bool) error
+	CreateBucket(name string, bucketAttrs BucketAttrs) error
 	ListBuckets() ([]Bucket, error)
 	GetBucket(name string) (Bucket, error)
+	UpdateBucket(name string, attrsToUpdate BucketAttrs) error
 	DeleteBucket(name string) error
 	CreateObject(obj StreamingObject, conditions Conditions) (StreamingObject, error)
 	ListObjects(bucketName string, prefix string, versions bool) ([]ObjectAttrs, error)
@@ -29,7 +30,8 @@ type Storage interface {
 	DeleteObject(bucketName, objectName string) error
 	PatchObject(bucketName, objectName string, attrsToUpdate ObjectAttrs) (StreamingObject, error)
 	UpdateObject(bucketName, objectName string, attrsToUpdate ObjectAttrs) (StreamingObject, error)
-	ComposeObject(bucketName string, objectNames []string, destinationName string, metadata map[string]string, contentType string) (StreamingObject, error)
+	ComposeObject(bucketName string, objectNames []string, destinationName string, metadata map[string]string, contentType string, contentDisposition string, contentLanguage string) (StreamingObject, error)
+	DeleteAllFiles() error
 }
 
 type Error string

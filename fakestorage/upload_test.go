@@ -22,6 +22,7 @@ import (
 
 	"cloud.google.com/go/storage"
 	"github.com/fsouza/fake-gcs-server/internal/checksum"
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/api/googleapi"
 )
 
@@ -68,6 +69,7 @@ func TestServerClientObjectWriter(t *testing.T) {
 			test := test
 			t.Run(test.testCase, func(t *testing.T) {
 				const contentType = "text/plain; charset=utf-8"
+				cacheControl := "public, max-age=3600"
 				server.CreateBucketWithOpts(CreateBucketOpts{Name: test.bucketName})
 				client := server.Client()
 
@@ -80,6 +82,7 @@ func TestServerClientObjectWriter(t *testing.T) {
 				w.Metadata = map[string]string{
 					"foo": "bar",
 				}
+				w.CacheControl = cacheControl
 				w.Write([]byte(content))
 				err := w.Close()
 				if err != nil {
@@ -121,6 +124,9 @@ func TestServerClientObjectWriter(t *testing.T) {
 				if !customTime.Equal(obj.CustomTime) {
 					t.Errorf("wrong custom time\nwant %q\ngot  %q", customTime.String(), obj.CustomTime.String())
 				}
+				if obj.CacheControl != cacheControl {
+					t.Errorf("wrong cache control\nwant %q\ngot  %q", cacheControl, obj.CacheControl)
+				}
 
 				reader, err := client.Bucket(test.bucketName).Object(test.objectName).NewReader(context.Background())
 				if err != nil {
@@ -152,6 +158,7 @@ func TestServerClientObjectWriterOverwrite(t *testing.T) {
 	runServersTest(t, runServersOptions{}, func(t *testing.T, server *Server) {
 		const content = "other content"
 		const contentType = "text/plain"
+		const cacheControl = "no-cache"
 		server.CreateObject(Object{
 			ObjectAttrs: ObjectAttrs{
 				BucketName:  "some-bucket",
@@ -163,6 +170,7 @@ func TestServerClientObjectWriterOverwrite(t *testing.T) {
 		objHandle := server.Client().Bucket("some-bucket").Object("some-object.txt")
 		w := objHandle.NewWriter(context.Background())
 		w.ContentType = contentType
+		w.CacheControl = cacheControl
 		w.Write([]byte(content))
 		err := w.Close()
 		if err != nil {
@@ -178,6 +186,9 @@ func TestServerClientObjectWriterOverwrite(t *testing.T) {
 		checkChecksum(t, []byte(content), obj)
 		if obj.ContentType != contentType {
 			t.Errorf("wrong content-type\nwsant %q\ngot  %q", contentType, obj.ContentType)
+		}
+		if obj.CacheControl != cacheControl {
+			t.Errorf("wrong cache control\nwant %q\ngot  %q", cacheControl, obj.CacheControl)
 		}
 	})
 }
@@ -222,7 +233,7 @@ func TestServerClientObjectWriterWithDoesNotExistPrecondition(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected overwriting existing object to fail, but received no error")
 		}
-		if err.Error() != "googleapi: Error 412: Precondition failed" {
+		if err.Error() != "googleapi: Error 412: Precondition failed, Precondition Failed" {
 			t.Errorf("expected HTTP 412 precondition failed error, but got %v", err)
 		}
 
@@ -344,7 +355,7 @@ func TestServerClientObjectOperationsWithIfGenerationNotMatchPrecondition(t *tes
 		if err == nil {
 			t.Fatal("expected overwriting existing object to fail, but received no error")
 		}
-		if err.Error() != "googleapi: Error 412: Precondition failed" {
+		if err.Error() != "googleapi: Error 412: Precondition failed, Precondition Failed" {
 			t.Errorf("expected HTTP 412 precondition failed error, but got %v", err)
 		}
 
@@ -487,7 +498,7 @@ func TestServerClientSimpleUpload(t *testing.T) {
 
 	const data = "some nice content"
 	const contentType = "text/plain"
-	req, err := http.NewRequest("POST", server.URL()+"/storage/v1/b/other-bucket/o?uploadType=media&name=some/nice/object.txt", strings.NewReader(data))
+	req, err := http.NewRequest("POST", server.URL()+"/upload/storage/v1/b/other-bucket/o?uploadType=media&name=some/nice/object.txt", strings.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,10 +610,19 @@ func TestServerClientUploadWithPredefinedAclPublicRead(t *testing.T) {
 	defer server.Stop()
 	server.CreateBucketWithOpts(CreateBucketOpts{Name: "other-bucket"})
 
-	const data = "some nice content"
 	const contentType = "text/plain"
 	const contentEncoding = "gzip"
-	req, err := http.NewRequest("POST", server.URL()+"/storage/v1/b/other-bucket/o?predefinedAcl=publicRead&uploadType=media&name=some/nice/object.txt&contentEncoding="+contentEncoding, strings.NewReader(data))
+
+	const data = "some nice content"
+	// store the data compressed with gzip
+	buf := &bytes.Buffer{}
+	gzw := gzip.NewWriter(buf)
+	if _, err := gzw.Write([]byte(data)); err != nil {
+		t.Fatal(err)
+	}
+	compressed := buf.Bytes()
+
+	req, err := http.NewRequest("POST", server.URL()+"/upload/storage/v1/b/other-bucket/o?predefinedAcl=publicRead&uploadType=media&name=some/nice/object.txt&contentEncoding="+contentEncoding, bytes.NewReader(compressed))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -644,13 +664,13 @@ func TestServerClientUploadWithPredefinedAclPublicRead(t *testing.T) {
 	if !isACLPublic(acl) {
 		t.Errorf("wrong acl\ngot %+v", acl)
 	}
-	if string(obj.Content) != data {
-		t.Errorf("wrong content\nwant %q\ngot  %q", string(obj.Content), data)
+	if string(obj.Content) != string(compressed) {
+		t.Errorf("wrong content\nwant %q\ngot  %q", string(obj.Content), string(compressed))
 	}
 	if obj.ContentType != contentType {
 		t.Errorf("wrong content type\nwant %q\ngot  %q", contentType, obj.ContentType)
 	}
-	checkChecksum(t, []byte(data), obj)
+	checkChecksum(t, compressed, obj)
 }
 
 func TestServerClientSimpleUploadNoName(t *testing.T) {
@@ -659,7 +679,7 @@ func TestServerClientSimpleUploadNoName(t *testing.T) {
 	server.CreateBucketWithOpts(CreateBucketOpts{Name: "other-bucket"})
 
 	const data = "some nice content"
-	req, err := http.NewRequest("POST", server.URL()+"/storage/v1/b/other-bucket/o?uploadType=media", strings.NewReader(data))
+	req, err := http.NewRequest("POST", server.URL()+"/upload/storage/v1/b/other-bucket/o?uploadType=media", strings.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -679,20 +699,11 @@ func TestServerClientSimpleUploadNoName(t *testing.T) {
 	}
 }
 
-func TestServerXMLPut(t *testing.T) {
-	server, err := NewServerWithOptions(Options{
-		PublicHost: "test",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestServerClientDeleteResumableUpload(t *testing.T) {
+	server := NewServer(nil)
 	defer server.Stop()
-	server.CreateBucketWithOpts(CreateBucketOpts{Name: "bucket1"})
-	server.CreateBucketWithOpts(CreateBucketOpts{Name: "bucket2"})
 
-	const data = "some nice content"
-	req, err := http.NewRequest("PUT", server.URL()+"/bucket1/path", strings.NewReader(data))
-	req.Host = "test"
+	req, err := http.NewRequest("DELETE", server.URL()+"/upload/storage/v1/b/other-bucket/o?uploadType=media&name=some/nice/object.txt", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -706,34 +717,9 @@ func TestServerXMLPut(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("got %d expected %d", resp.StatusCode, http.StatusOK)
-	}
-
-	req, err = http.NewRequest("PUT", server.URL()+"/bucket2/path", nil)
-	req.Host = "test"
-	req.Header.Set("x-goog-copy-source", "bucket1/path")
-
-	resp, err = client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("got %d expected %d", resp.StatusCode, http.StatusOK)
-	}
-
-	req, err = http.NewRequest("PUT", server.URL()+"/bucket2/path2", nil)
-	req.Host = "test"
-	req.Header.Set("x-goog-copy-source", "bucket1/nonexistent")
-
-	resp, err = client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Errorf("got %d expected %d", resp.StatusCode, http.StatusNotFound)
+	expectedStatus := 499
+	if resp.StatusCode != expectedStatus {
+		t.Errorf("wrong status code\nwant %d\ngot  %d", expectedStatus, resp.StatusCode)
 	}
 }
 
@@ -742,7 +728,7 @@ func TestServerInvalidUploadType(t *testing.T) {
 	defer server.Stop()
 	server.CreateBucketWithOpts(CreateBucketOpts{Name: "other-bucket"})
 	const data = "some nice content"
-	req, err := http.NewRequest("POST", server.URL()+"/storage/v1/b/other-bucket/o?uploadType=bananas&name=some-object.txt", strings.NewReader(data))
+	req, err := http.NewRequest("POST", server.URL()+"/upload/storage/v1/b/other-bucket/o?uploadType=bananas&name=some-object.txt", strings.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1050,4 +1036,105 @@ func isACLPublic(acl []storage.ACLRule) bool {
 		}
 	}
 	return false
+}
+
+func TestParseContentTypeParams(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name           string
+		input          string
+		expectedParams map[string]string
+	}{
+		{
+			name:           "no boundary",
+			input:          "multipart/related",
+			expectedParams: map[string]string{},
+		},
+		{
+			name:           "with boundary",
+			input:          "multipart/related; boundary=something",
+			expectedParams: map[string]string{"boundary": "something"},
+		},
+		{
+			name:           "with quoted boundary",
+			input:          `multipart/related; boundary="something"`,
+			expectedParams: map[string]string{"boundary": "something"},
+		},
+		{
+			name:           "boundaries that have a single quote, but don't use special chars",
+			input:          `multipart/related; boundary='something'`,
+			expectedParams: map[string]string{"boundary": "'something'"},
+		},
+		{
+			name:           "special characters within single quotes",
+			input:          `text/plain; boundary='===============1523364337061494617=='`,
+			expectedParams: map[string]string{"boundary": "===============1523364337061494617=="},
+		},
+		{
+			name:           "special characters within single quotes + other parameters",
+			input:          `text/plain; boundary='===============1523364337061494617=='; some=thing`,
+			expectedParams: map[string]string{"boundary": "===============1523364337061494617==", "some": "thing"},
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			params, err := parseContentTypeParams(test.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if diff := cmp.Diff(params, test.expectedParams); diff != "" {
+				t.Errorf("unexpected params: %v", diff)
+			}
+		})
+	}
+}
+
+func TestParseContentTypeParamsGsutilEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	// "hardening" of the regex, to make sure we don't miss anything. As we
+	// run into bugs, this slice will grow.
+	testCases := []string{
+		"===============5900997287163282353==",
+		"===============5900997287163282353",
+		"590099728(7163282353",
+		"something with spaces",
+		"                ",
+		"===============5900997287163282353==590099728===",
+		"(",
+		")",
+		"<",
+		">",
+		"@",
+		",",
+		";",
+		":",
+		"/",
+		"[",
+		"]",
+		"?",
+		"=",
+	}
+
+	for _, testCase := range testCases {
+		testCase := testCase
+		t.Run(testCase, func(t *testing.T) {
+			t.Parallel()
+			input := fmt.Sprintf("text/plain; a=b; boundary='%s'; c=d", testCase)
+			expectedParams := map[string]string{"boundary": testCase, "a": "b", "c": "d"}
+
+			params, err := parseContentTypeParams(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if diff := cmp.Diff(params, expectedParams); diff != "" {
+				t.Errorf("unexpected params: %v", diff)
+			}
+		})
+	}
 }

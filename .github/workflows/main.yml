@@ -8,68 +8,80 @@ on:
     branches:
       - main
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_name != 'main' }}
-
 jobs:
+  # Validates that we can compile on the targets below
+  compile:
+    strategy:
+      matrix:
+        go_version:
+          - "1.23"
+          - "1.24"
+        goos:
+          - darwin
+          - freebsd
+          - linux
+          - openbsd
+          - windows
+        goarch:
+          - amd64
+          - arm64
+
+    name: cross-compilation (GOOS=${{ matrix.goos }}, GOARCH=${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5.0.0
+
+      - uses: actions/setup-go@v5.5.0
+        with:
+          go-version: "1.x"
+
+      - run: go build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+
   test:
     strategy:
       matrix:
         go_version:
-          - 1.19
-          - "1.20"
+          - "1.23"
+          - "1.24"
         os:
           - macos
           - ubuntu
           - windows
-        arch:
-          - 386
-          - amd64
-        exclude:
-          - os: macos
-            arch: 386
 
-    name: tests (${{ matrix.os }}/go-${{ matrix.go_version }}-${{ matrix.arch }})
+    name: tests (${{ matrix.os }}/go-${{ matrix.go_version }})
     runs-on: ${{ matrix.os }}-latest
     steps:
-      - uses: actions/checkout@v3.5.2
+      - uses: actions/checkout@v5.0.0
 
-      - uses: actions/setup-go@v4.0.0
+      - uses: actions/setup-go@v5.5.0
         id: go
         with:
           go-version: ${{ matrix.go_version }}
 
       - name: run-tests-race
-        if: ${{ matrix.arch == 'amd64' }}
-        env:
-          GOARCH: "${{ matrix.arch }}"
         run: go test -race -vet all -mod readonly ./...
-
-      - name: run-tests
-        if: ${{ matrix.arch == '386' }}
-        env:
-          GOARCH: "${{ matrix.arch }}"
-        run: go test -vet all -mod readonly ./...
 
   lint:
     name: lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3.5.2
+      - uses: actions/checkout@v5.0.0
 
-      - uses: golangci/golangci-lint-action@v3.4.0
+      - uses: golangci/golangci-lint-action@v8.0.0
 
   staticcheck:
     name: staticcheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3.5.2
+      - uses: actions/checkout@v5.0.0
 
-      - uses: actions/setup-go@v4.0.0
+      - uses: actions/setup-go@v5.5.0
         id: go
         with:
-          go-version: "1.20"
+          go-version: "1.24"
 
       - run: |
           go install honnef.co/go/tools/cmd/staticcheck@master
@@ -81,7 +93,7 @@ jobs:
 
       - name: staticcheck cache
         id: staticcheck-cache
-        uses: actions/cache@v3.3.1
+        uses: actions/cache@v4.2.4
         with:
           path: ~/.cache/staticcheck
           key: "${{ steps.get-staticcheck-version.outputs.version }}"
@@ -94,12 +106,12 @@ jobs:
     name: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3.5.2
+      - uses: actions/checkout@v5.0.0
 
-      - uses: actions/setup-go@v4.0.0
+      - uses: actions/setup-go@v5.5.0
         id: go
         with:
-          go-version: "1.20"
+          go-version: "1.24"
 
       - name: go-build
         run: go build -o fake-gcs-server
@@ -113,7 +125,7 @@ jobs:
           args: -c "./fake-gcs-server -h"
 
       - name: upload binary
-        uses: actions/upload-artifact@v3.1.2
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: fake-gcs-server
           path: ./fake-gcs-server
@@ -126,11 +138,14 @@ jobs:
           - lang: python
             docker-image: python:latest
             entrypoint: /bin/bash
+          - lang: gsutil
+            docker-image: python:3.11
+            entrypoint: /bin/bash
           - lang: node
-            docker-image: node:14-alpine
+            docker-image: node:20-alpine
             entrypoint: /bin/sh
           - lang: go
-            docker-image: golang:alpine
+            docker-image: golang:1.24-alpine
             entrypoint: /bin/sh
           - lang: dotnet
             docker-image: mcr.microsoft.com/dotnet/sdk:5.0-alpine
@@ -139,12 +154,18 @@ jobs:
             docker-image: mozilla/sbt:8u292_1.5.7
             entrypoint: /bin/sh
           - lang: java
-            docker-image: openjdk:11
+            docker-image: openjdk:17
             entrypoint: /bin/sh
           - lang: cpp
             docker-image: alpine:3.15.4
             entrypoint: /bin/sh
           - lang: curl
+            docker-image: alpine
+            entrypoint: /bin/sh
+          - lang: curl-both-scheme-default-ports
+            docker-image: alpine
+            entrypoint: /bin/sh
+          - lang: curl-both-scheme-non-default-ports
             docker-image: alpine
             entrypoint: /bin/sh
 
@@ -155,10 +176,10 @@ jobs:
       - lint
       - staticcheck
     steps:
-      - uses: actions/checkout@v3.5.2
+      - uses: actions/checkout@v5.0.0
 
       - name: download binary
-        uses: actions/download-artifact@v3.0.2
+        uses: actions/download-artifact@v5.0.0
         with:
           name: fake-gcs-server
 

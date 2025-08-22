@@ -32,8 +32,8 @@ type bucketInMemory struct {
 	archivedObjects []Object
 }
 
-func newBucketInMemory(name string, versioningEnabled bool) bucketInMemory {
-	return bucketInMemory{Bucket{name, versioningEnabled, time.Now()}, []Object{}, []Object{}}
+func newBucketInMemory(name string, versioningEnabled bool, bucketAttrs BucketAttrs) bucketInMemory {
+	return bucketInMemory{Bucket{name, versioningEnabled, time.Now(), bucketAttrs.DefaultEventBasedHold}, []Object{}, []Object{}}
 }
 
 func (bm *bucketInMemory) addObject(obj Object) Object {
@@ -44,10 +44,13 @@ func (bm *bucketInMemory) addObject(obj Object) Object {
 		obj.Md5Hash = checksum.EncodedMd5Hash(obj.Content)
 	}
 	if obj.Etag == "" {
-		obj.Etag = fmt.Sprintf("%q", obj.Md5Hash)
+		obj.Etag = obj.Md5Hash
 	}
 	if obj.Size == 0 {
 		obj.Size = int64(len(obj.Content))
+	}
+	if obj.StorageClass == "" {
+		obj.StorageClass = "STANDARD"
 	}
 	obj.Generation = getNewGenerationIfZero(obj.Generation)
 	index := findObject(obj, bm.activeObjects, false)
@@ -143,7 +146,7 @@ func NewStorageMemory(objects []StreamingObject) (Storage, error) {
 		if err != nil {
 			return nil, err
 		}
-		s.CreateBucket(o.BucketName, false)
+		s.CreateBucket(o.BucketName, BucketAttrs{false, false})
 		bucket := s.buckets[o.BucketName]
 		bucket.addObject(bufferedObject)
 		s.buckets[o.BucketName] = bucket
@@ -151,18 +154,29 @@ func NewStorageMemory(objects []StreamingObject) (Storage, error) {
 	return s, nil
 }
 
+func (s *storageMemory) UpdateBucket(bucketName string, attrsToUpdate BucketAttrs) error {
+	bucketInMemory, err := s.getBucketInMemory(bucketName)
+	if err != nil {
+		return err
+	}
+	bucketInMemory.DefaultEventBasedHold = attrsToUpdate.DefaultEventBasedHold
+	bucketInMemory.VersioningEnabled = attrsToUpdate.VersioningEnabled
+	s.buckets[bucketName] = bucketInMemory
+	return nil
+}
+
 // CreateBucket creates a bucket.
-func (s *storageMemory) CreateBucket(name string, versioningEnabled bool) error {
+func (s *storageMemory) CreateBucket(name string, bucketAttrs BucketAttrs) error {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	bucket, err := s.getBucketInMemory(name)
 	if err == nil {
-		if bucket.VersioningEnabled != versioningEnabled {
+		if bucket.VersioningEnabled != bucketAttrs.VersioningEnabled {
 			return fmt.Errorf("a bucket named %s already exists, but with different properties", name)
 		}
 		return nil
 	}
-	s.buckets[name] = newBucketInMemory(name, versioningEnabled)
+	s.buckets[name] = newBucketInMemory(name, bucketAttrs.VersioningEnabled, bucketAttrs)
 	return nil
 }
 
@@ -172,7 +186,7 @@ func (s *storageMemory) ListBuckets() ([]Bucket, error) {
 	defer s.mtx.RUnlock()
 	buckets := []Bucket{}
 	for _, bucketInMemory := range s.buckets {
-		buckets = append(buckets, Bucket{bucketInMemory.Name, bucketInMemory.VersioningEnabled, bucketInMemory.TimeCreated})
+		buckets = append(buckets, Bucket{bucketInMemory.Name, bucketInMemory.VersioningEnabled, bucketInMemory.TimeCreated, false})
 	}
 	return buckets, nil
 }
@@ -182,7 +196,7 @@ func (s *storageMemory) GetBucket(name string) (Bucket, error) {
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
 	bucketInMemory, err := s.getBucketInMemory(name)
-	return Bucket{bucketInMemory.Name, bucketInMemory.VersioningEnabled, bucketInMemory.TimeCreated}, err
+	return Bucket{bucketInMemory.Name, bucketInMemory.VersioningEnabled, bucketInMemory.TimeCreated, bucketInMemory.DefaultEventBasedHold}, err
 }
 
 func (s *storageMemory) getBucketInMemory(name string) (bucketInMemory, error) {
@@ -214,7 +228,7 @@ func (s *storageMemory) CreateObject(obj StreamingObject, conditions Conditions)
 	defer s.mtx.Unlock()
 	bucketInMemory, err := s.getBucketInMemory(obj.BucketName)
 	if err != nil {
-		bucketInMemory = newBucketInMemory(obj.BucketName, false)
+		bucketInMemory = newBucketInMemory(obj.BucketName, false, BucketAttrs{})
 	}
 	bufferedObj, err := obj.BufferedObject()
 	currentGeneration := findLastObjectGeneration(bufferedObj, bucketInMemory.activeObjects)
@@ -333,7 +347,7 @@ func (s *storageMemory) UpdateObject(bucketName, objectName string, attrsToUpdat
 	return obj, nil
 }
 
-func (s *storageMemory) ComposeObject(bucketName string, objectNames []string, destinationName string, metadata map[string]string, contentType string) (StreamingObject, error) {
+func (s *storageMemory) ComposeObject(bucketName string, objectNames []string, destinationName string, metadata map[string]string, contentType string, contentDisposition string, contentLanguage string) (StreamingObject, error) {
 	var data []byte
 	for _, n := range objectNames {
 		obj, err := s.GetObject(bucketName, n)
@@ -350,12 +364,16 @@ func (s *storageMemory) ComposeObject(bucketName string, objectNames []string, d
 	var dest Object
 	streamingDest, err := s.GetObject(bucketName, destinationName)
 	if err != nil {
+		now := time.Now().Format(timestampFormat)
 		dest = Object{
 			ObjectAttrs: ObjectAttrs{
-				BucketName:  bucketName,
-				Name:        destinationName,
-				ContentType: contentType,
-				Created:     time.Now().String(),
+				BucketName:         bucketName,
+				Name:               destinationName,
+				ContentType:        contentType,
+				ContentDisposition: contentDisposition,
+				ContentLanguage:    contentLanguage,
+				Created:            now,
+				Updated:            now,
 			},
 		}
 	} else {
@@ -378,4 +396,11 @@ func (s *storageMemory) ComposeObject(bucketName string, objectNames []string, d
 	}
 
 	return result, nil
+}
+
+func (s *storageMemory) DeleteAllFiles() error {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	s.buckets = make(map[string]bucketInMemory)
+	return nil
 }
